@@ -74,7 +74,7 @@ func TestMain(m *testing.M) {
 	// setup sigint handler for graceful unmount on interrupt/terminate
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGABRT)
-	go UnmountHandler(sigChan, server)
+	go UnmountHandler(sigChan, server, mountLoc)
 
 	// mount fs in background thread
 	go server.Serve()

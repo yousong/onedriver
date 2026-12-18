@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -36,7 +37,12 @@ Valid options:
 }
 
 func main() {
-	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"})
+	// FatalWriter runs the exit hooks (unmount!) when zerolog's Fatal()
+	// closes the writer on its way to os.Exit(1), so fatal errors hit after
+	// the filesystem is mounted do not leave a dead mount behind.
+	log.Logger = log.Output(common.FatalWriter{
+		Writer: zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"},
+	})
 
 	// setup cli parsing
 	authOnly := flag.BoolP("auth-only", "a", false,
@@ -103,6 +109,16 @@ func main() {
 	mountpoint := flag.Arg(0)
 	st, err := os.Stat(mountpoint)
 	if err != nil || !st.IsDir() {
+		if errors.Is(err, syscall.ENOTCONN) {
+			// almost certainly a dead FUSE mount left behind by a killed
+			// previous instance; do not unmount it ourselves, it may have
+			// been set up by others.
+			log.Fatal().
+				Str("mountpoint", mountpoint).
+				Msg("Mountpoint looks like a stale (dead) FUSE mount, run " +
+					"\"fusermount3 -uz " + mountpoint + "\" or \"umount -l " +
+					mountpoint + "\" first.")
+		}
 		log.Fatal().
 			Str("mountpoint", mountpoint).
 			Msg("Mountpoint did not exist or was not a directory.")
@@ -145,10 +161,15 @@ func main() {
 			"(Try running \"fusermount3 -uz %s\")\n", mountpoint)
 	}
 
+	// make sure the mount does not outlive the process on any exit path,
+	// including log.Fatal() hit by background goroutines (token renewal,
+	// delta loop, uploads)
+	common.RegisterExitHook(func() { fs.Cleanup(server, mountpoint) })
+
 	// setup signal handler for graceful unmount on signals like sigint
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go fs.UnmountHandler(sigChan, server)
+	go fs.UnmountHandler(sigChan, server, mountpoint)
 
 	// serve filesystem
 	log.Info().
@@ -156,4 +177,7 @@ func main() {
 		Str("mountpoint", absMountPath).
 		Msg("Serving filesystem.")
 	server.Serve()
+
+	// the serve loop ended without the filesystem being unmounted
+	common.RunExitHooks()
 }
