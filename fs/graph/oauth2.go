@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/imdario/mergo"
@@ -51,6 +52,7 @@ type Auth struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	path         string // auth tokens remember their path for use by Refresh()
+	nextAttempt  int64  // unix time of the next renewal attempt after a transient failure
 }
 
 // AuthError is an authentication error from the Microsoft API. Generally we don't see
@@ -87,47 +89,103 @@ func (a *Auth) FromFile(file string) error {
 	return a.applyDefaults()
 }
 
-// Refresh auth tokens if expired.
+// refreshAttempt serializes renewal attempts: concurrent Refresh() calls
+// from the delta loop, filesystem operations and upload sessions could
+// otherwise race on the shared Auth struct and burn/rotate the same refresh
+// token against AAD more than once, which can invalidate it.
+var refreshAttempt sync.Mutex
+
+// renewalClient must not hang forever: the old code used the default client
+// (no timeout), so a stalled connection to the token endpoint blocked
+// every goroutine calling Refresh().
+var renewalClient = &http.Client{Timeout: 60 * time.Second}
+
+// failedRenewalBackoff is how long to wait before retrying a renewal that
+// failed for transient reasons (network error, throttling, server error).
+const failedRenewalBackoff = 15
+
+// Refresh auth tokens if expired. Failures are deliberately non-fatal and
+// must not run the interactive oauth flow: while we are mounted, a prompt
+// on stdin would EOF and log.Fatal() away the filesystem (and used to leave
+// a dead mount behind). Callers treat the stale token like an offline
+// state; the renewal is retried on a later call.
 func (a *Auth) Refresh() {
-	if a.ExpiresAt <= time.Now().Unix() {
-		oldTime := a.ExpiresAt
-		postData := strings.NewReader("client_id=" + a.ClientID +
-			"&redirect_uri=" + a.RedirectURL +
-			"&refresh_token=" + a.RefreshToken +
-			"&grant_type=refresh_token")
-		resp, err := http.Post(a.TokenURL,
-			"application/x-www-form-urlencoded",
-			postData)
+	a.refresh(false)
+}
 
-		var reauth bool
-		if err != nil {
-			if IsOffline(err) || resp == nil {
-				log.Trace().Err(err).Msg("Network unreachable during token renewal, ignoring.")
-				return
-			}
-			log.Error().Err(err).Msg("Could not POST to renew tokens, forcing reauth.")
-			reauth = true
-		} else {
-			// put here so as to avoid spamming the log when offline
-			log.Info().Msg("Auth tokens expired, attempting renewal.")
-		}
-		defer resp.Body.Close()
+// ForceRefresh renews the access token even if our own expiry bookkeeping
+// claims it is still valid, for when the server rejected a request with
+// HTTP 401 anyway.
+func (a *Auth) ForceRefresh() {
+	a.refresh(true)
+}
 
-		body, _ := ioutil.ReadAll(resp.Body)
-		json.Unmarshal(body, &a)
-		if a.ExpiresAt == oldTime {
-			a.ExpiresAt = time.Now().Unix() + a.ExpiresIn
-		}
+func (a *Auth) refresh(force bool) {
+	if a.ExpiresAt > time.Now().Unix() && !force {
+		return
+	}
+	if a.nextAttempt > time.Now().Unix() {
+		return // transient failure recently; back off before hammering AAD
+	}
 
-		if reauth || a.AccessToken == "" || a.RefreshToken == "" {
-			log.Error().
-				Bytes("response", body).
-				Int("http_code", resp.StatusCode).
-				Msg("Failed to renew access tokens. Attempting to reauthenticate.")
-			a = newAuth(a.AuthConfig, a.path, false)
-		} else {
-			a.ToFile(a.path)
+	refreshAttempt.Lock()
+	defer refreshAttempt.Unlock()
+	// another goroutine may have renewed the tokens while we waited
+	if a.ExpiresAt > time.Now().Unix() && !force {
+		return
+	}
+	if a.nextAttempt > time.Now().Unix() {
+		return
+	}
+	a.nextAttempt = 0
+
+	postData := strings.NewReader("client_id=" + a.ClientID +
+		"&redirect_uri=" + a.RedirectURL +
+		"&refresh_token=" + a.RefreshToken +
+		"&grant_type=refresh_token")
+	resp, err := renewalClient.Post(a.TokenURL,
+		"application/x-www-form-urlencoded",
+		postData)
+	if err != nil {
+		log.Trace().Err(err).Msg("Network error during token renewal, will retry.")
+		a.nextAttempt = time.Now().Unix() + failedRenewalBackoff
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := ioutil.ReadAll(resp.Body)
+
+	// decode into a copy: error responses (429 throttling, 5xx, a proxy's
+	// HTML error page) parse into an Auth with unchanged-or-empty fields,
+	// which previously got written back as a "renewal" and marked fresh for
+	// another hour.
+	var renewed Auth
+	jsonErr := json.Unmarshal(body, &renewed)
+	if jsonErr != nil || resp.StatusCode != 200 ||
+		renewed.AccessToken == "" || renewed.RefreshToken == "" {
+		// did the server explicitly invalidate our refresh token? then no
+		// automatic recovery is possible and a human must reauthenticate
+		var authErr AuthError
+		if json.Unmarshal(body, &authErr) == nil && authErr.Error == "invalid_grant" {
+			log.Fatal().Msg("OneDrive invalidated our refresh token (invalid_grant). " +
+				"Run \"onedriver --auth-only\" to reauthenticate.")
 		}
+		log.Warn().
+			Bytes("response", body).
+			Int("http_code", resp.StatusCode).
+			Msg("Could not renew access tokens, will retry.")
+		a.nextAttempt = time.Now().Unix() + failedRenewalBackoff
+		return
+	}
+
+	a.AccessToken = renewed.AccessToken
+	a.RefreshToken = renewed.RefreshToken
+	if renewed.ExpiresIn > 0 {
+		a.ExpiresIn = renewed.ExpiresIn
+	}
+	a.ExpiresAt = time.Now().Unix() + a.ExpiresIn
+	log.Info().Msg("Auth tokens renewed.")
+	if err := a.ToFile(a.path); err != nil {
+		log.Error().Err(err).Msg("Could not save renewed auth tokens to file.")
 	}
 }
 

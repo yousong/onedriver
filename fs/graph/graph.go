@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/imdario/mergo"
 	"github.com/rs/zerolog/log"
 )
 
@@ -74,11 +73,12 @@ func Request(resource string, auth *Auth, method string, content io.Reader, head
 		log.Warn().
 			Str("code", err.Error.Code).
 			Str("message", err.Error.Message).
-			Msg("Authentication token invalid or new app permissions required, " +
-				"forcing reauth before retrying.")
+			Msg("Authentication token invalid, forcing token renewal before retrying.")
 
-		reauth := newAuth(auth.AuthConfig, auth.path, false)
-		mergo.Merge(auth, reauth, mergo.WithOverride)
+		// renew with the refresh token instead of running the interactive
+		// oauth flow: headless (e.g. containerized) onedriver would prompt
+		// on a dead stdin, EOF, and log.Fatal() itself away mid-serve.
+		auth.ForceRefresh()
 		request.Header.Set("Authorization", "bearer "+auth.AccessToken)
 	}
 	if response.StatusCode >= 500 || response.StatusCode == 401 {
